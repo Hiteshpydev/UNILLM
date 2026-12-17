@@ -2,6 +2,7 @@ import base64
 from io import BytesIO
 import os
 from pathlib import Path
+import time
 
 import requests
 from dotenv import load_dotenv
@@ -13,6 +14,8 @@ load_dotenv(PROJECT_ROOT / ".env")
 JINA_RERANK_URL = "https://api.jina.ai/v1/rerank"
 JINA_RERANK_MODEL = "jina-reranker-m0"
 RERANK_IMAGE_SIZE = (512, 512)
+RERANK_RATE_LIMIT_RETRIES = 2
+RERANK_RATE_LIMIT_WAIT_SECONDS = 60
 
 
 def _image_to_data_url(image_path: str) -> str:
@@ -136,15 +139,37 @@ def rerank_chunks(
     }
 
     try:
-        response = requests.post(
-            JINA_RERANK_URL,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=60,
-        )
+        for attempt in range(RERANK_RATE_LIMIT_RETRIES + 1):
+            response = requests.post(
+                JINA_RERANK_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=60,
+            )
+            if response.status_code != 429:
+                break
+
+            try:
+                error_code = response.json().get("code")
+            except (ValueError, AttributeError):
+                error_code = None
+
+            if (
+                error_code != "RATE_TOKEN_LIMIT_EXCEEDED"
+                or attempt == RERANK_RATE_LIMIT_RETRIES
+            ):
+                break
+
+            retry_after = response.headers.get("Retry-After")
+            try:
+                wait_seconds = max(float(retry_after), 1.0)
+            except (TypeError, ValueError):
+                wait_seconds = RERANK_RATE_LIMIT_WAIT_SECONDS
+            time.sleep(wait_seconds)
+
         response.raise_for_status()
     except requests.RequestException as exc:
         detail = ""

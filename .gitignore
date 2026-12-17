@@ -8,3 +8,4 @@ uploads/
 extracted_images/
 # Local Jina embedding cache
 data/embedding_cache.sqlite3
+eval/.retrieval_cache.json

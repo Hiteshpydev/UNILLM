@@ -18,16 +18,17 @@ def retrieve_chunks(
     dense_limit: int = 10,
     sparse_limit: int = 10,
     candidate_limit: int = 5,
+    rerank: bool = True,
 ) -> list[dict]:
     """
     Retrieve candidates using Qdrant hybrid search and rerank them with Jina.
     Filters candidates by session_id when provided.
 
-    Pipeline:
-        Dense retrieval:       10 candidates
-        Sparse BM25 retrieval: 10 candidates
-        RRF fusion:            5 candidates
-        Jina reranking:        final 5 candidates
+    Pipeline defaults:
+        Dense retrieval:       dense_limit candidates
+        Sparse BM25 retrieval: sparse_limit candidates
+        RRF fusion:            candidate_limit candidates
+        Final results:         limit candidates, optionally reranked
     """
 
     if not isinstance(question, str) or not question.strip():
@@ -50,6 +51,8 @@ def retrieve_chunks(
 
     if limit > candidate_limit:
         raise ValueError("limit cannot exceed candidate_limit.")
+    if not isinstance(rerank, bool):
+        raise ValueError("rerank must be a boolean.")
 
     question = question.strip()
 
@@ -124,11 +127,14 @@ def retrieve_chunks(
     if not candidates:
         return []
 
-    results = rerank_chunks(
-        question=question,
-        chunks=candidates,
-        top_n=min(limit, len(candidates)),
-    )
+    if rerank:
+        results = rerank_chunks(
+            question=question,
+            chunks=candidates,
+            top_n=min(limit, len(candidates)),
+        )
+    else:
+        results = candidates[:limit]
 
     # 7. Return the final ranked chunks
     return results

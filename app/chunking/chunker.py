@@ -259,9 +259,25 @@ def create_children(
             text = content.get("text", "").strip()
 
             if text:
+                previous_location = (
+                    text_buffer[-1]["location"] if text_buffer else None
+                )
+                current_location = item["location"]
+                if (
+                    previous_location
+                    and previous_location.get("type") == "page"
+                    and current_location.get("type") == "page"
+                    and previous_location != current_location
+                ):
+                    segments.append({
+                        "type": "text",
+                        "items": text_buffer
+                    })
+                    text_buffer = []
+
                 text_buffer.append({
                     "text": text,
-                    "location": item["location"]
+                    "location": current_location
                 })
 
         else:

@@ -179,7 +179,8 @@ def parse_pdf(file_path):
                     data.append({
                         "location": {
                             "type": "image",
-                            "number": image_count
+                            "number": image_count,
+                            "page": page_number
                         },
                         "content": {
                             "type": "image",
