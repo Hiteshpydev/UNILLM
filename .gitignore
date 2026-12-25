@@ -9,3 +9,10 @@ extracted_images/
 # Local Jina embedding cache
 data/embedding_cache.sqlite3
 eval/.retrieval_cache.json
+eval/.generation_pilot_cache.json
+eval/images/
+eval/.gitignore
+eval/results/
+eval/requirements.txt
+eval/index_pdf.py
+
