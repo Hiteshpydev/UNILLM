@@ -1,4 +1,4 @@
-"""Evaluate cached RAG answers and add generation scores to the retrieval workbook."""
+"""Evaluate cached RAG answers and write results to the generation workbook."""
 
 import argparse
 import asyncio
@@ -22,7 +22,7 @@ from ragas import __version__ as RAGAS_VERSION
 from ragas.llms import llm_factory
 from ragas.metrics.collections import MultiModalFaithfulness, MultiModalRelevance
 from ragas.prompt import multi_modal_prompt as image_policy
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +30,7 @@ EVAL_DIR = Path(__file__).resolve().parent
 DATASET_PATH = PROJECT_ROOT / "data" / "golden_dataset_ml_60qa.jsonl"
 RETRIEVAL_CACHE_PATH = EVAL_DIR / ".retrieval_cache.json"
 GENERATION_CACHE_PATH = EVAL_DIR / ".generation_pilot_cache.json"
-WORKBOOK_PATH = EVAL_DIR / "retrieval_results.xlsx"
+GENERATION_WORKBOOK_PATH = EVAL_DIR / "result_generation.xlsx"
 IMAGE_DIR = EVAL_DIR / "images"
 PILOT_IDS = ("ML-033", "ML-046", "ML-056")
 EVAL_SESSION_ID = "eval-ml-golden-v1"
@@ -221,14 +221,14 @@ def update_workbook(
     retrieval_cache: dict,
     generation_cache: dict,
 ) -> None:
-    workbook = load_workbook(WORKBOOK_PATH)
-    if "Generation Results" in workbook.sheetnames:
-        del workbook["Generation Results"]
-    sheet = workbook.worksheets[0]
-    for row_number in range(1, sheet.max_row + 1):
-        if sheet.cell(row_number, 1).value == "Generation evaluation":
-            sheet.delete_rows(row_number, sheet.max_row - row_number + 1)
-            break
+    if GENERATION_WORKBOOK_PATH.is_file():
+        workbook = load_workbook(GENERATION_WORKBOOK_PATH)
+        sheet = workbook.worksheets[0]
+    else:
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Generation Results"
+    sheet.delete_rows(1, sheet.max_row)
 
     completed = [
         record
@@ -267,7 +267,7 @@ def update_workbook(
             list(HEADERS),
         ]
     )
-    section_row = sheet.max_row + 2
+    section_row = 1
     for offset, values in enumerate(rows):
         for column, value in enumerate(values, start=1):
             sheet.cell(section_row + offset, column, value)
@@ -317,7 +317,7 @@ def update_workbook(
     sheet.auto_filter.ref = f"A{header_row}:Q{sheet.max_row}"
     for column, width in {"A": 14, "D": 48, "E": 48, "F": 48, "L": 36, "N": 36}.items():
         sheet.column_dimensions[column].width = width
-    workbook.save(WORKBOOK_PATH)
+    workbook.save(GENERATION_WORKBOOK_PATH)
     workbook.close()
 
 
@@ -497,20 +497,21 @@ def main() -> None:
         return
 
     if not GENERATION_CACHE_PATH.is_file():
-        workbook = load_workbook(WORKBOOK_PATH, read_only=True)
-        sheet = workbook.worksheets[0]
-        has_results = any(
-            cell.value == "Generation evaluation"
-            for row in sheet.iter_rows(min_col=1, max_col=1)
-            for cell in row
-        )
-        workbook.close()
-        if has_results:
-            print(
-                "Generation results already exist but the cache is missing; "
-                "inspect the workbook before rerunning."
+        if GENERATION_WORKBOOK_PATH.is_file():
+            workbook = load_workbook(GENERATION_WORKBOOK_PATH, read_only=True)
+            sheet = workbook.worksheets[0]
+            has_results = any(
+                cell.value == "Generation evaluation"
+                for row in sheet.iter_rows(min_col=1, max_col=1)
+                for cell in row
             )
-            return
+            workbook.close()
+            if has_results:
+                print(
+                    "Generation results already exist but the cache is missing; "
+                    "inspect the workbook before rerunning."
+                )
+                return
         generation_cache = {}
     else:
         generation_cache = load_cache()
@@ -532,7 +533,7 @@ def main() -> None:
     ):
         GENERATION_CACHE_PATH.unlink(missing_ok=True)
         print("All 60 cases are recorded; generation cache removed.")
-    print(f"Updated {WORKBOOK_PATH}")
+    print(f"Updated {GENERATION_WORKBOOK_PATH}")
 
 
 if __name__ == "__main__":
