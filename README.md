@@ -89,6 +89,37 @@ as `lecture-notes.pdf - Page 4`, `lecture-slides.pptx - Slide 7`, or
 `reading.docx - Paragraph 12`. Internal IDs remain available to the
 application for tracing, but they are not shown as raw JSON to users.
 
+## Evaluation results
+
+The 60-question golden dataset was used to evaluate hybrid retrieval and
+multimodal answer generation.
+
+### Retrieval
+
+Retrieval was measured at top 5 and top 10. The reranked run retrieved the top
+10 after dense and sparse candidate retrieval with RRF, then Jina reranking.
+
+| Metric | RRF baseline | Reranked |
+| --- | ---: | ---: |
+| Recall@5 | 91.7% | 99.2% |
+| Recall@10 | 99.2% | 100% |
+| Hit@5 | 93.3% | 100% |
+| Hit@10 | 100% | 100% |
+| MRR | 0.810 | 0.949 |
+
+### Generation
+
+Ragas 0.4.4 multimodal faithfulness and relevance were scored by the
+Azure OpenAI-compatible `gpt-4.1-mini` judge. Both metrics averaged **98.3%**
+(59 of 60 cases scored 1); ML-026 scored 0 for both metrics.
+
+This run used two generator model versions: 27 cases with `gemini-3.8-flash`
+and 33 with `gemini-3.5-flash-lite`. Generation scores are therefore a
+mixed-model result, not a single-model comparison.
+
+Detailed results: [retrieval_results.xlsx](eval/retrieval_results.xlsx) and
+[result_generation.xlsx](eval/result_generation.xlsx).
+
 ## Technology stack
 
 | Area | Technology |

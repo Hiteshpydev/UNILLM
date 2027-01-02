@@ -2,10 +2,10 @@
 
 import argparse
 import csv
-import hashlib
 import json
 import statistics
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -13,11 +13,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 APP_ROOT = PROJECT_ROOT / "app"
 DATASET_PATH = PROJECT_ROOT / "data" / "golden_dataset_ml_60qa.jsonl"
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
-CACHE_PATH = Path(__file__).resolve().parent / ".retrieval_cache.json"
 EVAL_SESSION_ID = "eval-ml-golden-v1"
 
 sys.path.insert(0, str(APP_ROOT))
 
+from embeddings import embedder
 from retrieval.retriever import retrieve_chunks
 
 
@@ -68,20 +68,6 @@ def summarize(rows: list[dict], group_by: str | None = None) -> dict:
     return summary
 
 
-def cache_key(question: str, args: argparse.Namespace) -> str:
-    settings = {
-        "question": question,
-        "session_id": EVAL_SESSION_ID,
-        "dense_limit": args.dense_limit,
-        "sparse_limit": args.sparse_limit,
-        "candidate_limit": args.candidate_limit,
-        "limit": 10,
-        "rerank": not args.no_rerank,
-    }
-    encoded = json.dumps(settings, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-rerank", action="store_true", help="Evaluate RRF order without Jina reranking.")
@@ -94,13 +80,11 @@ def main() -> None:
         parser.error("--candidate-limit must be at least 10.")
 
     dataset = load_dataset()
-    cache = json.loads(CACHE_PATH.read_text(encoding="utf-8")) if CACHE_PATH.exists() else {}
     rows = []
 
-    for index, item in enumerate(dataset, start=1):
-        key = cache_key(item["user_input"], args)
-        units = cache.get(key)
-        if units is None:
+    with tempfile.TemporaryDirectory(prefix="unilm-eval-embeddings-") as cache_dir:
+        embedder.EMBEDDING_CACHE_PATH = Path(cache_dir) / "embeddings.sqlite3"
+        for index, item in enumerate(dataset, start=1):
             units = retrieve_chunks(
                 question=item["user_input"],
                 session_id=EVAL_SESSION_ID,
@@ -110,33 +94,28 @@ def main() -> None:
                 candidate_limit=args.candidate_limit,
                 rerank=not args.no_rerank,
             )
-            cache[key] = units
-            CACHE_PATH.write_text(
-                json.dumps(cache, ensure_ascii=True),
-                encoding="utf-8",
-            )
 
-        pages = [page_for_unit(unit) for unit in units]
-        gold_pages = set(item["gold_pages"])
-        first_gold_rank = next(
-            (rank for rank, page in enumerate(pages, start=1) if page in gold_pages),
-            None,
-        )
-        row = {
-            "id": item["id"],
-            "modality": item["modality"],
-            "needs_visual": item["needs_visual"],
-            "difficulty": item["difficulty"],
-            "unit": item["unit"],
-            "recall@5": len(gold_pages & set(pages[:5])) / len(gold_pages),
-            "recall@10": len(gold_pages & set(pages[:10])) / len(gold_pages),
-            "hit@5": float(bool(gold_pages & set(pages[:5]))),
-            "hit@10": float(bool(gold_pages & set(pages[:10]))),
-            "rr": 1 / first_gold_rank if first_gold_rank else 0.0,
-            "retrieved_pages": pages,
-        }
-        rows.append(row)
-        print(f"[{index}/{len(dataset)}] {item['id']} pages={pages[:10]}")
+            pages = [page_for_unit(unit) for unit in units]
+            gold_pages = set(item["gold_pages"])
+            first_gold_rank = next(
+                (rank for rank, page in enumerate(pages, start=1) if page in gold_pages),
+                None,
+            )
+            row = {
+                "id": item["id"],
+                "modality": item["modality"],
+                "needs_visual": item["needs_visual"],
+                "difficulty": item["difficulty"],
+                "unit": item["unit"],
+                "recall@5": len(gold_pages & set(pages[:5])) / len(gold_pages),
+                "recall@10": len(gold_pages & set(pages[:10])) / len(gold_pages),
+                "hit@5": float(bool(gold_pages & set(pages[:5]))),
+                "hit@10": float(bool(gold_pages & set(pages[:10]))),
+                "rr": 1 / first_gold_rank if first_gold_rank else 0.0,
+                "retrieved_pages": pages,
+            }
+            rows.append(row)
+            print(f"[{index}/{len(dataset)}] {item['id']} pages={pages[:10]}")
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     run_name = "rrf" if args.no_rerank else "reranked"

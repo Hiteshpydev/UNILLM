@@ -1,4 +1,4 @@
-"""Evaluate cached RAG answers and write results to the generation workbook."""
+"""Generate answers for the golden dataset and score them with Ragas."""
 
 import argparse
 import asyncio
@@ -10,6 +10,7 @@ import re
 import shutil
 import statistics
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -28,11 +29,7 @@ from openpyxl.styles import Font, PatternFill
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 EVAL_DIR = Path(__file__).resolve().parent
 DATASET_PATH = PROJECT_ROOT / "data" / "golden_dataset_ml_60qa.jsonl"
-RETRIEVAL_CACHE_PATH = EVAL_DIR / ".retrieval_cache.json"
-GENERATION_CACHE_PATH = EVAL_DIR / ".generation_pilot_cache.json"
 GENERATION_WORKBOOK_PATH = EVAL_DIR / "result_generation.xlsx"
-IMAGE_DIR = EVAL_DIR / "images"
-PILOT_IDS = ("ML-033", "ML-046", "ML-056")
 EVAL_SESSION_ID = "eval-ml-golden-v1"
 JUDGE_PROVIDER = "Azure OpenAI-compatible"
 IMAGE_SUFFIXES = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
@@ -61,27 +58,24 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.generation.generator import GEMINI_MODEL, generate_answer
 
-
-def cache_key(question: str) -> str:
-    settings = {
-        "question": question,
-        "session_id": EVAL_SESSION_ID,
-        "dense_limit": 30,
-        "sparse_limit": 30,
-        "candidate_limit": 20,
-        "limit": 10,
-        "rerank": True,
-    }
-    return hashlib.sha256(
-        json.dumps(settings, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+sys.path.insert(0, str(PROJECT_ROOT / "app"))
+from embeddings import embedder
+from app.retrieval.retriever import retrieve_chunks
 
 
-def units_for(item: dict, retrieval_cache: dict) -> list[dict]:
-    units = retrieval_cache.get(cache_key(item["user_input"]), [])[:5]
-    if not units:
-        raise ValueError(f"Cached top-five contexts are missing for {item['id']}.")
-    return units
+def load_dataset() -> list[dict]:
+    dataset = [
+        json.loads(line)
+        for line in DATASET_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    ids = {item.get("id") for item in dataset}
+    if len(dataset) != 60 or len(ids) != 60:
+        raise ValueError("Expected 60 unique golden dataset records.")
+    for item in dataset:
+        if not item.get("user_input") or not item.get("reference"):
+            raise ValueError(f"Question or reference is missing for {item['id']}.")
+    return dataset
 
 
 def page_for_unit(unit: dict) -> int | None:
@@ -110,7 +104,6 @@ def image_path_for_unit(unit: dict) -> Path:
         path.relative_to(PROJECT_ROOT)
     except ValueError as error:
         raise ValueError("Retrieved image path escapes the project directory.") from error
-
     if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
         raise ValueError(f"Retrieved image is missing or unsupported: {path.name}")
     mime_type, _ = mimetypes.guess_type(path.name)
@@ -124,7 +117,12 @@ def image_path_for_unit(unit: dict) -> Path:
     return path
 
 
-def ragas_context(item_id: str, index: int, unit: dict) -> str | None:
+def ragas_context(
+    item_id: str,
+    index: int,
+    unit: dict,
+    image_dir: Path,
+) -> str | None:
     content = unit.get("content") or {}
     content_type = content.get("type")
     if content_type == "text":
@@ -139,186 +137,10 @@ def ragas_context(item_id: str, index: int, unit: dict) -> str | None:
         str(source.relative_to(PROJECT_ROOT)).encode("utf-8")
     ).hexdigest()[:12]
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", item_id)
-    target = IMAGE_DIR / f"{safe_id}_{index}_{image_id}{source.suffix.lower()}"
-    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    target = image_dir / f"{safe_id}_{index}_{image_id}{source.suffix.lower()}"
+    image_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
-    target = target.resolve()
-    try:
-        target.relative_to(IMAGE_DIR.resolve())
-    except ValueError as error:
-        raise ValueError("Ragas image path escapes the evaluation image directory.") from error
-    return str(target)
-
-
-def validate(dataset: list[dict], retrieval_cache: dict) -> dict:
-    ids = {item.get("id") for item in dataset}
-    if len(dataset) != 60 or len(ids) != 60 or any(
-        item_id not in ids for item_id in PILOT_IDS
-    ):
-        raise ValueError("Expected 60 unique golden dataset records and all pilot IDs.")
-
-    context_count = 0
-    image_count = 0
-    for item in dataset:
-        if not item.get("user_input") or not item.get("reference"):
-            raise ValueError(f"Question or reference is missing for {item['id']}.")
-        usable = 0
-        for unit in units_for(item, retrieval_cache):
-            content = unit.get("content") or {}
-            if content.get("type") == "text":
-                usable += bool((content.get("text") or "").strip())
-            elif content.get("type") == "table":
-                usable += content.get("data") is not None
-            elif content.get("type") == "image":
-                image_path_for_unit(unit)
-                usable += 1
-                image_count += 1
-        if not usable:
-            raise ValueError(f"No usable top-five contexts for {item['id']}.")
-        context_count += usable
-
-    pilot_types = {
-        (unit.get("content") or {}).get("type")
-        for unit in units_for(
-            next(item for item in dataset if item["id"] == PILOT_IDS[0]),
-            retrieval_cache,
-        )
-    }
-    if not {"text", "image"} <= pilot_types:
-        raise ValueError(f"{PILOT_IDS[0]} must have text and image evidence.")
-    return {"records": len(dataset), "contexts": context_count, "images": image_count}
-
-
-def load_cache() -> dict:
-    if not GENERATION_CACHE_PATH.is_file():
-        return {}
-    cache = json.loads(GENERATION_CACHE_PATH.read_text(encoding="utf-8"))
-    cache = {
-        item_id: record
-        for item_id, record in cache.items()
-        if (
-            record.get("response")
-            or record.get("scores")
-            or record.get("status") in {"failed", "generating", "scoring"}
-        )
-    }
-    for record in cache.values():
-        if record.get("scores") and record.get("judge_provider") != JUDGE_PROVIDER:
-            record["scores"] = {}
-            if record.get("status") == "complete":
-                record["status"] = "generated" if record.get("response") else "not run"
-    return cache
-
-
-def save_cache(cache: dict) -> None:
-    temporary = GENERATION_CACHE_PATH.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(cache, ensure_ascii=True), encoding="utf-8")
-    temporary.replace(GENERATION_CACHE_PATH)
-
-
-def update_workbook(
-    dataset: list[dict],
-    retrieval_cache: dict,
-    generation_cache: dict,
-) -> None:
-    if GENERATION_WORKBOOK_PATH.is_file():
-        workbook = load_workbook(GENERATION_WORKBOOK_PATH)
-        sheet = workbook.worksheets[0]
-    else:
-        workbook = Workbook()
-        sheet = workbook.active
-        sheet.title = "Generation Results"
-    sheet.delete_rows(1, sheet.max_row)
-
-    completed = [
-        record
-        for record in generation_cache.values()
-        if record.get("status") == "complete"
-    ]
-    failed = sum(
-        record.get("status") == "failed" for record in generation_cache.values()
-    )
-    rows = [
-        ["Generation evaluation"],
-        ["Dataset cases", len(dataset)],
-        ["Completed", len(completed)],
-        ["Failed", failed],
-        ["Pending", max(len(dataset) - len(completed) - failed, 0)],
-    ]
-    for metric in ("faithfulness", "relevance"):
-        values = [
-            record["scores"][metric]["value"]
-            for record in completed
-            if metric in record.get("scores", {})
-        ]
-        rows.append(
-            [
-                f"{metric.title()} mean (binary pass fraction)",
-                round(statistics.mean(values), 3) if values else None,
-            ]
-        )
-    rows.extend(
-        [
-            ["Ragas version", RAGAS_VERSION],
-            ["Generator model", GEMINI_MODEL],
-            ["Judge provider", JUDGE_PROVIDER],
-            ["Judge deployment", os.getenv("AZURE_OPENAI_DEPLOYMENT", "")],
-            [],
-            list(HEADERS),
-        ]
-    )
-    section_row = 1
-    for offset, values in enumerate(rows):
-        for column, value in enumerate(values, start=1):
-            sheet.cell(section_row + offset, column, value)
-    header_row = section_row + len(rows) - 1
-    for cell in sheet[header_row]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="1F4E78")
-
-    for item in dataset:
-        record = generation_cache.get(item["id"], {})
-        units = units_for(item, retrieval_cache)
-        pages = [page_for_unit(unit) for unit in units]
-        context_types = sorted(
-            {
-                (unit.get("content") or {}).get("type")
-                for unit in units
-                if (unit.get("content") or {}).get("type")
-            }
-        )
-        scores = record.get("scores", {})
-        values = (
-            [
-                item["id"],
-                item["modality"],
-                item["needs_visual"],
-                item["user_input"],
-                record.get("response"),
-                item["reference"],
-                ", ".join(str(page) for page in pages if page is not None),
-                ", ".join(context_types),
-                record.get("generator_model"),
-                record.get("source_count"),
-                scores.get("faithfulness", {}).get("value"),
-                scores.get("faithfulness", {}).get("reason"),
-                scores.get("relevance", {}).get("value"),
-                scores.get("relevance", {}).get("reason"),
-                record.get("status")
-                or ("generated" if record.get("response") else "not run"),
-                record.get("error"),
-                record.get("evaluated_at"),
-            ]
-        )
-        row_number = sheet.max_row + 1
-        for column, value in enumerate(values, start=1):
-            sheet.cell(row_number, column, value)
-    sheet.freeze_panes = f"A{header_row + 1}"
-    sheet.auto_filter.ref = f"A{header_row}:Q{sheet.max_row}"
-    for column, width in {"A": 14, "D": 48, "E": 48, "F": 48, "L": 36, "N": 36}.items():
-        sheet.column_dimensions[column].width = width
-    workbook.save(GENERATION_WORKBOOK_PATH)
-    workbook.close()
+    return str(target.resolve())
 
 
 def azure_client() -> tuple[str, AsyncOpenAI]:
@@ -353,186 +175,286 @@ def azure_client() -> tuple[str, AsyncOpenAI]:
     )
 
 
+def load_existing_results() -> dict[str, dict]:
+    if not GENERATION_WORKBOOK_PATH.is_file():
+        return {}
+    workbook = load_workbook(GENERATION_WORKBOOK_PATH, read_only=True, data_only=True)
+    try:
+        sheet = workbook.worksheets[0]
+        header_row = next(
+            (
+                row_number
+                for row_number, row in enumerate(
+                    sheet.iter_rows(min_col=1, max_col=1, values_only=True),
+                    start=1,
+                )
+                if row[0] == "ID"
+            ),
+            None,
+        )
+        if header_row is None:
+            return {}
+        results = {}
+        for values in sheet.iter_rows(min_row=header_row + 1, values_only=True):
+            if not values or not isinstance(values[0], str) or not values[0].startswith("ML-"):
+                continue
+            scores = {}
+            for name, value_index, reason_index in (
+                ("faithfulness", 10, 11),
+                ("relevance", 12, 13),
+            ):
+                if values[value_index] is not None:
+                    scores[name] = {
+                        "value": float(values[value_index]),
+                        "reason": values[reason_index],
+                    }
+            results[values[0]] = {
+                "id": values[0],
+                "response": values[4],
+                "retrieved_pages": [
+                    int(page.strip())
+                    for page in str(values[6] or "").split(",")
+                    if page.strip().isdigit()
+                ],
+                "context_types": [
+                    value.strip()
+                    for value in str(values[7] or "").split(",")
+                    if value.strip()
+                ],
+                "generator_model": values[8],
+                "source_count": values[9],
+                "scores": scores,
+                "status": values[14],
+                "error": values[15],
+                "evaluated_at": values[16],
+            }
+        return results
+    finally:
+        workbook.close()
+
+
+def write_workbook(dataset: list[dict], results: dict[str, dict]) -> None:
+    if GENERATION_WORKBOOK_PATH.is_file():
+        workbook = load_workbook(GENERATION_WORKBOOK_PATH)
+        sheet = workbook.worksheets[0]
+    else:
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Generation Results"
+    sheet.delete_rows(1, sheet.max_row)
+
+    completed = [
+        record for record in results.values() if record.get("status") == "complete"
+    ]
+    failed = sum(record.get("status") == "failed" for record in results.values())
+    summary = [
+        ["Generation evaluation"],
+        ["Dataset cases", len(dataset)],
+        ["Completed", len(completed)],
+        ["Failed", failed],
+        ["Pending", max(len(dataset) - len(completed) - failed, 0)],
+    ]
+    for metric in ("faithfulness", "relevance"):
+        values = [
+            record["scores"][metric]["value"]
+            for record in completed
+            if metric in record.get("scores", {})
+        ]
+        summary.append(
+            [
+                f"{metric.title()} mean (binary pass fraction)",
+                round(statistics.mean(values), 3) if values else None,
+            ]
+        )
+    summary.extend(
+        [
+            ["Ragas version", RAGAS_VERSION],
+            ["Generator model", GEMINI_MODEL],
+            ["Judge provider", JUDGE_PROVIDER],
+            ["Judge deployment", os.getenv("AZURE_OPENAI_DEPLOYMENT", "")],
+            [],
+            list(HEADERS),
+        ]
+    )
+    for row_number, values in enumerate(summary, start=1):
+        for column, value in enumerate(values, start=1):
+            sheet.cell(row_number, column, value)
+    header_row = len(summary)
+    for cell in sheet[header_row]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1F4E78")
+
+    for item in dataset:
+        record = results.get(item["id"], {})
+        scores = record.get("scores", {})
+        values = (
+            item["id"],
+            item["modality"],
+            item["needs_visual"],
+            item["user_input"],
+            record.get("response"),
+            item["reference"],
+            ", ".join(str(page) for page in record.get("retrieved_pages", [])),
+            ", ".join(record.get("context_types", [])),
+            record.get("generator_model"),
+            record.get("source_count"),
+            scores.get("faithfulness", {}).get("value"),
+            scores.get("faithfulness", {}).get("reason"),
+            scores.get("relevance", {}).get("value"),
+            scores.get("relevance", {}).get("reason"),
+            record.get("status", "not run"),
+            record.get("error"),
+            record.get("evaluated_at"),
+        )
+        row_number = sheet.max_row + 1
+        for column, value in enumerate(values, start=1):
+            sheet.cell(row_number, column, value)
+    sheet.freeze_panes = f"A{header_row + 1}"
+    sheet.auto_filter.ref = f"A{header_row}:Q{sheet.max_row}"
+    for column, width in {"A": 14, "D": 48, "E": 48, "F": 48, "L": 36, "N": 36}.items():
+        sheet.column_dimensions[column].width = width
+    workbook.save(GENERATION_WORKBOOK_PATH)
+    workbook.close()
+
+
 async def evaluate(
-    selected: list[dict],
     dataset: list[dict],
-    retrieval_cache: dict,
-    generation_cache: dict,
+    results: dict[str, dict],
+    image_dir: Path,
 ) -> None:
     deployment, client = azure_client()
-    llm = llm_factory(
-        deployment,
-        provider="openai",
-        client=client,
-        adapter="instructor",
-    )
+    llm = llm_factory(deployment, provider="openai", client=client, adapter="instructor")
     faithfulness = MultiModalFaithfulness(llm=llm)
     relevance = MultiModalRelevance(llm=llm)
     image_policy.ALLOW_LOCAL_FILE_ACCESS = True
-    image_policy.ALLOWED_IMAGE_BASE_DIR = str(IMAGE_DIR.resolve())
+    image_policy.ALLOWED_IMAGE_BASE_DIR = str(image_dir.resolve())
 
     try:
-        for item in selected:
+        for item in dataset:
             item_id = item["id"]
-            units = units_for(item, retrieval_cache)
-            contexts = [
-                context
-                for index, unit in enumerate(units)
-                if (context := ragas_context(item_id, index, unit)) is not None
-            ]
-            if not contexts:
-                raise ValueError(f"No usable top-five contexts for {item_id}.")
+            record = results.setdefault(item_id, {})
+            if (
+                record.get("status") == "complete"
+                and record.get("generator_model") == GEMINI_MODEL
+                and {"faithfulness", "relevance"} <= record.get("scores", {}).keys()
+            ):
+                continue
+            if record.get("generator_model") != GEMINI_MODEL:
+                record.clear()
 
-            record = generation_cache.setdefault(item_id, {})
-            record.update(
-                {
-                    "id": item_id,
-                    "modality": item["modality"],
-                    "needs_visual": item["needs_visual"],
-                    "user_input": item["user_input"],
-                    "reference": item["reference"],
-                    "retrieved_pages": [page_for_unit(unit) for unit in units],
-                    "scores": record.get("scores") or {},
-                    "judge_provider": JUDGE_PROVIDER,
-                    "judge_deployment": deployment,
-                    "status": "generating" if not record.get("response") else "scoring",
-                    "error": None,
-                }
-            )
+            try:
+                units = retrieve_chunks(
+                    question=item["user_input"],
+                    session_id=EVAL_SESSION_ID,
+                    limit=10,
+                    dense_limit=30,
+                    sparse_limit=30,
+                    candidate_limit=20,
+                    rerank=True,
+                )[:5]
+                if not units:
+                    raise ValueError(f"No retrieved contexts for {item_id}.")
+                contexts = [
+                    context
+                    for index, unit in enumerate(units)
+                    if (
+                        context := ragas_context(item_id, index, unit, image_dir)
+                    ) is not None
+                ]
+                if not contexts:
+                    raise ValueError(f"No usable retrieved contexts for {item_id}.")
 
-            if not record.get("response"):
-                save_cache(generation_cache)
-                try:
+                record.update(
+                    {
+                        "id": item_id,
+                        "retrieved_pages": [
+                            page_for_unit(unit)
+                            for unit in units
+                            if page_for_unit(unit) is not None
+                        ],
+                        "context_types": sorted(
+                            {
+                                (unit.get("content") or {}).get("type")
+                                for unit in units
+                                if (unit.get("content") or {}).get("type")
+                            }
+                        ),
+                        "scores": record.get("scores", {}),
+                        "status": "generating" if not record.get("response") else "scoring",
+                        "error": None,
+                    }
+                )
+                write_workbook(dataset, results)
+
+                if not record.get("response"):
                     generated = generate_answer(item["user_input"], units)
-                except GeminiAPIError as error:
-                    record["status"] = "failed"
-                    record["error"] = (
-                        f"Generator API request failed ({type(error).__name__})."
-                    )
-                    save_cache(generation_cache)
-                    update_workbook(dataset, retrieval_cache, generation_cache)
-                    raise
-                if not generated.get("answer"):
-                    record["status"] = "failed"
-                    record["error"] = "Generator returned no answer."
-                    save_cache(generation_cache)
-                    update_workbook(dataset, retrieval_cache, generation_cache)
-                    raise RuntimeError(f"Generator returned no answer for {item_id}.")
-                record["response"] = generated["answer"]
-                record["generator_model"] = generated.get("model", GEMINI_MODEL)
-                record["source_count"] = len(generated.get("sources", []))
-                save_cache(generation_cache)
+                    if not generated.get("answer"):
+                        raise ValueError(f"Generator returned no answer for {item_id}.")
+                    record["response"] = generated["answer"]
+                    record["generator_model"] = generated.get("model", GEMINI_MODEL)
+                    record["source_count"] = len(generated.get("sources", []))
 
-            metrics = {
-                "faithfulness": lambda: faithfulness.ascore(
-                    response=record["response"],
-                    retrieved_contexts=contexts,
-                ),
-                "relevance": lambda: relevance.ascore(
-                    user_input=item["user_input"],
-                    response=record["response"],
-                    retrieved_contexts=contexts,
-                ),
-            }
-            for name, score in metrics.items():
-                if name in record["scores"]:
-                    continue
-                try:
-                    result = await score()
-                except APIError as error:
-                    record["status"] = "failed"
-                    record["error"] = (
-                        f"Azure judge API request failed ({type(error).__name__})."
-                    )
-                    save_cache(generation_cache)
-                    update_workbook(dataset, retrieval_cache, generation_cache)
-                    raise
-                reason = getattr(result, "reason", None)
-                record["scores"][name] = {
-                    "value": float(result.value),
-                    "reason": str(reason) if reason is not None else None,
+                metrics = {
+                    "faithfulness": lambda: faithfulness.ascore(
+                        response=record["response"],
+                        retrieved_contexts=contexts,
+                    ),
+                    "relevance": lambda: relevance.ascore(
+                        user_input=item["user_input"],
+                        response=record["response"],
+                        retrieved_contexts=contexts,
+                    ),
                 }
-                save_cache(generation_cache)
-                update_workbook(dataset, retrieval_cache, generation_cache)
+                for name, score in metrics.items():
+                    if name in record["scores"]:
+                        continue
+                    result = await score()
+                    reason = getattr(result, "reason", None)
+                    record["scores"][name] = {
+                        "value": float(result.value),
+                        "reason": str(reason) if reason is not None else None,
+                    }
 
-            record["status"] = "complete"
-            record["evaluated_at"] = datetime.now(timezone.utc).isoformat()
-            save_cache(generation_cache)
-            update_workbook(dataset, retrieval_cache, generation_cache)
-            print(
-                f"{item_id}: faithfulness={record['scores']['faithfulness']['value']}, "
-                f"relevance={record['scores']['relevance']['value']}"
-            )
+                record["status"] = "complete"
+                record["evaluated_at"] = datetime.now(timezone.utc).isoformat()
+                write_workbook(dataset, results)
+                print(
+                    f"{item_id}: faithfulness={record['scores']['faithfulness']['value']}, "
+                    f"relevance={record['scores']['relevance']['value']}"
+                )
+            except GeminiAPIError:
+                record["status"] = "failed"
+                record["error"] = "Generator API request failed."
+                write_workbook(dataset, results)
+                raise
+            except APIError:
+                record["status"] = "failed"
+                record["error"] = "Judge API request failed."
+                write_workbook(dataset, results)
+                raise
+            except ValueError as error:
+                record["status"] = "failed"
+                record["error"] = str(error)
+                write_workbook(dataset, results)
+                raise
     finally:
         await client.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--limit", type=int, choices=(1, 3))
-    parser.add_argument("--all", action="store_true")
-    parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--run", action="store_true", help="Run live retrieval, generation, and scoring.")
     args = parser.parse_args()
-    if args.all != args.confirm or (args.all and args.limit is not None):
-        parser.error("--all requires --confirm and cannot be combined with --limit.")
-    if args.dry_run and (args.all or args.limit is not None):
-        parser.error("--dry-run cannot be combined with a live run.")
-    if not args.dry_run and not args.all and args.limit is None:
-        args.dry_run = True
-
-    dataset = [
-        json.loads(line)
-        for line in DATASET_PATH.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    retrieval_cache = json.loads(RETRIEVAL_CACHE_PATH.read_text(encoding="utf-8"))
-    validation = validate(dataset, retrieval_cache)
-    print(
-        f"Validated {validation['records']} questions, "
-        f"{validation['contexts']} cached contexts, {validation['images']} images."
-    )
-    if args.dry_run:
-        print("Dry run; no API calls made.")
+    dataset = load_dataset()
+    results = load_existing_results()
+    if not args.run:
+        print(f"Validated {len(dataset)} golden questions. No API calls made.")
         return
 
-    if not GENERATION_CACHE_PATH.is_file():
-        if GENERATION_WORKBOOK_PATH.is_file():
-            workbook = load_workbook(GENERATION_WORKBOOK_PATH, read_only=True)
-            sheet = workbook.worksheets[0]
-            has_results = any(
-                cell.value == "Generation evaluation"
-                for row in sheet.iter_rows(min_col=1, max_col=1)
-                for cell in row
-            )
-            workbook.close()
-            if has_results:
-                print(
-                    "Generation results already exist but the cache is missing; "
-                    "inspect the workbook before rerunning."
-                )
-                return
-        generation_cache = {}
-    else:
-        generation_cache = load_cache()
-    by_id = {item["id"]: item for item in dataset}
-    if args.all:
-        if generation_cache.get(PILOT_IDS[0], {}).get("status") != "complete":
-            raise ValueError("Complete the one-case sanity check before --all.")
-        selected = dataset
-    else:
-        if args.limit == 3 and generation_cache.get(PILOT_IDS[0], {}).get("status") != "complete":
-            raise ValueError(f"Complete the one-case pilot ({PILOT_IDS[0]}) first.")
-        selected = [by_id[item_id] for item_id in PILOT_IDS[: args.limit]]
-
-    update_workbook(dataset, retrieval_cache, generation_cache)
-    asyncio.run(evaluate(selected, dataset, retrieval_cache, generation_cache))
-    if args.all and all(
-        generation_cache.get(item["id"], {}).get("status") in {"complete", "failed"}
-        for item in dataset
-    ):
-        GENERATION_CACHE_PATH.unlink(missing_ok=True)
-        print("All 60 cases are recorded; generation cache removed.")
+    with tempfile.TemporaryDirectory(prefix="unilm-eval-") as temp_dir:
+        temp_path = Path(temp_dir)
+        embedder.EMBEDDING_CACHE_PATH = temp_path / "embeddings.sqlite3"
+        asyncio.run(evaluate(dataset, results, temp_path / "images"))
     print(f"Updated {GENERATION_WORKBOOK_PATH}")
 
 
